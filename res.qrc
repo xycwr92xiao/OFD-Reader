@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file>ofdreader.ico</file>
+        <file>ofdreader.png</file>
+    </qresource>
+</RCC>
