@@ -206,6 +206,7 @@ private:
     QAction        *m_actionSave      = nullptr;
     QAction        *m_actionRotate    = nullptr;   // ★ 新增
     QAction *m_actionNew = nullptr;
+    QStringList m_tempOfdFiles;   // 本次打开 OFD 时生成的临时文件，clearAll 时清理
 };
 
 // ============================ 单页滚动区 ============================

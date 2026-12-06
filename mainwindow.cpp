@@ -27,7 +27,379 @@
 #include <QDir>        // QDir::homePath()
 #include <QSettings>
 #include <QScreen>
+#include <QDebug>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QUuid>
+#include <QFile>
+#include <QDir>
+#include <cstring>
+#include <zlib.h>
 
+namespace {
+
+struct ZipEntry {
+    QByteArray name;
+    quint16 flags      = 0;
+    quint16 method     = 0;
+    quint16 time       = 0;
+    quint16 date       = 0;
+    quint32 crc        = 0;
+    quint32 compSize   = 0;
+    quint32 uncompSize = 0;
+    quint32 localOffset= 0;
+    QByteArray data;   // 解压后的数据
+};
+
+static quint16 rd16(const char *p)
+{
+    return quint16(quint8(p[0])) | (quint16(quint8(p[1])) << 8);
+}
+
+static quint32 rd32(const char *p)
+{
+    return quint32(quint8(p[0]))
+         | (quint32(quint8(p[1])) << 8)
+         | (quint32(quint8(p[2])) << 16)
+         | (quint32(quint8(p[3])) << 24);
+}
+
+static void wr16(QByteArray &b, quint16 v)
+{
+    b.append(char(v & 0xff));
+    b.append(char((v >> 8) & 0xff));
+}
+
+static void wr32(QByteArray &b, quint32 v)
+{
+    b.append(char(v & 0xff));
+    b.append(char((v >> 8) & 0xff));
+    b.append(char((v >> 16) & 0xff));
+    b.append(char((v >> 24) & 0xff));
+}
+
+static QByteArray inflateRawData(const QByteArray &in, int outSize, bool *ok)
+{
+    if (ok) *ok = false;
+    if (outSize < 0) return QByteArray();
+    if (outSize == 0) {
+        if (ok) *ok = true;
+        return QByteArray();
+    }
+
+    QByteArray out;
+    out.resize(outSize);
+
+    z_stream zs;
+    std::memset(&zs, 0, sizeof(zs));
+
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK)
+        return QByteArray();
+
+    zs.next_in  = reinterpret_cast<Bytef*>(const_cast<char*>(in.constData()));
+    zs.avail_in = uInt(in.size());
+    zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    zs.avail_out= uInt(out.size());
+
+    int ret = inflate(&zs, Z_FINISH);
+    bool good = (ret == Z_STREAM_END && zs.total_out == uLong(outSize));
+
+    inflateEnd(&zs);
+
+    if (ok) *ok = good;
+    return good ? out : QByteArray();
+}
+
+static bool readZipEntries(const QByteArray &zip,
+                           QList<ZipEntry> &entries,
+                           QString *err)
+{
+    if (zip.size() < 22) {
+        if (err) *err = QStringLiteral("ZIP 文件过短");
+        return false;
+    }
+
+    int eocd = -1;
+    const int minPos = qMax(0, zip.size() - 22 - 65535);
+    for (int i = zip.size() - 22; i >= minPos; --i) {
+        if (rd32(zip.constData() + i) == 0x06054b50) {
+            eocd = i;
+            break;
+        }
+    }
+
+    if (eocd < 0) {
+        if (err) *err = QStringLiteral("未找到 ZIP EOCD");
+        return false;
+    }
+
+    const quint16 count     = rd16(zip.constData() + eocd + 10);
+    const quint32 cdOffset  = rd32(zip.constData() + eocd + 16);
+
+    int p = int(cdOffset);
+    entries.clear();
+    entries.reserve(count);
+
+    for (quint16 i = 0; i < count; ++i) {
+        if (p + 46 > zip.size() || rd32(zip.constData() + p) != 0x02014b50) {
+            if (err) *err = QStringLiteral("ZIP 中央目录损坏");
+            return false;
+        }
+
+        ZipEntry e;
+        e.flags      = rd16(zip.constData() + p + 8);
+        e.method     = rd16(zip.constData() + p + 10);
+        e.time       = rd16(zip.constData() + p + 12);
+        e.date       = rd16(zip.constData() + p + 14);
+        e.crc        = rd32(zip.constData() + p + 16);
+        e.compSize   = rd32(zip.constData() + p + 20);
+        e.uncompSize = rd32(zip.constData() + p + 24);
+        e.localOffset= rd32(zip.constData() + p + 42);
+
+        const quint16 nameLen    = rd16(zip.constData() + p + 28);
+        const quint16 extraLen   = rd16(zip.constData() + p + 30);
+        const quint16 commentLen = rd16(zip.constData() + p + 32);
+
+        if (p + 46 + nameLen + extraLen + commentLen > zip.size()) {
+            if (err) *err = QStringLiteral("ZIP 文件名越界");
+            return false;
+        }
+
+        e.name = zip.mid(p + 46, nameLen);
+
+        const int lp = int(e.localOffset);
+        if (lp + 30 > zip.size() || rd32(zip.constData() + lp) != 0x04034b50) {
+            if (err) *err = QStringLiteral("ZIP 本地头损坏");
+            return false;
+        }
+
+        const quint16 lnameLen  = rd16(zip.constData() + lp + 26);
+        const quint16 lextraLen = rd16(zip.constData() + lp + 28);
+        const int dataOffset = lp + 30 + lnameLen + lextraLen;
+
+        if (dataOffset < 0 || dataOffset + int(e.compSize) > zip.size()) {
+            if (err) *err = QStringLiteral("ZIP 数据越界");
+            return false;
+        }
+
+        QByteArray comp = zip.mid(dataOffset, int(e.compSize));
+
+        if (e.method == 0) {
+            e.data = comp;
+        } else if (e.method == 8) {
+            bool ok = false;
+            e.data = inflateRawData(comp, int(e.uncompSize), &ok);
+            if (!ok) {
+                if (err) *err = QStringLiteral("ZIP deflate 解压失败");
+                return false;
+            }
+        } else {
+            if (err) *err = QStringLiteral("不支持的 ZIP 压缩方式: %1").arg(e.method);
+            return false;
+        }
+
+        entries.append(e);
+        p += 46 + nameLen + extraLen + commentLen;
+    }
+
+    return true;
+}
+
+static bool writeZipStore(const QString &path,
+                          const QList<ZipEntry> &entries,
+                          QString *err)
+{
+    if (entries.size() > 65535) {
+        if (err) *err = QStringLiteral("ZIP 条目过多");
+        return false;
+    }
+
+    QByteArray out;
+    QByteArray cd;
+
+    for (const ZipEntry &e : entries) {
+        const QByteArray name = e.name;
+        const QByteArray data = e.data;
+        const quint16 flags = 0x0800; // UTF-8 文件名
+
+        uLong c = crc32(0L, Z_NULL, 0);
+        c = crc32(c, reinterpret_cast<const Bytef*>(data.constData()), uInt(data.size()));
+        const quint32 crc = quint32(c);
+
+        const quint32 localOffset = quint32(out.size());
+
+        // local file header
+        wr32(out, 0x04034b50);
+        wr16(out, 20);
+        wr16(out, flags);
+        wr16(out, 0);          // store，不压缩
+        wr16(out, e.time);
+        wr16(out, e.date);
+        wr32(out, crc);
+        wr32(out, quint32(data.size()));
+        wr32(out, quint32(data.size()));
+        wr16(out, quint16(name.size()));
+        wr16(out, 0);
+        out.append(name);
+        out.append(data);
+
+        // central directory
+        wr32(cd, 0x02014b50);
+        wr16(cd, 20);
+        wr16(cd, 20);
+        wr16(cd, flags);
+        wr16(cd, 0);          // store
+        wr16(cd, e.time);
+        wr16(cd, e.date);
+        wr32(cd, crc);
+        wr32(cd, quint32(data.size()));
+        wr32(cd, quint32(data.size()));
+        wr16(cd, quint16(name.size()));
+        wr16(cd, 0);          // extra
+        wr16(cd, 0);          // comment
+        wr16(cd, 0);          // disk
+        wr16(cd, 0);          // internal attr
+        wr32(cd, 0);          // external attr
+        wr32(cd, localOffset);
+        cd.append(name);
+    }
+
+    const quint32 cdOffset = quint32(out.size());
+    out.append(cd);
+
+    // EOCD
+    wr32(out, 0x06054b50);
+    wr16(out, 0);
+    wr16(out, 0);
+    wr16(out, quint16(entries.size()));
+    wr16(out, quint16(entries.size()));
+    wr32(out, quint32(cd.size()));
+    wr32(out, cdOffset);
+    wr16(out, 0);
+
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (err) *err = QStringLiteral("无法写入临时 OFD: %1").arg(f.errorString());
+        return false;
+    }
+
+    if (f.write(out) != out.size()) {
+        if (err) *err = QStringLiteral("写入临时 OFD 失败");
+        return false;
+    }
+
+    if (!f.commit()) {
+        if (err) *err = QStringLiteral("提交临时 OFD 失败: %1").arg(f.errorString());
+        return false;
+    }
+
+    return true;
+}
+
+// 返回 true 表示 XML 被修改
+static bool fillEmptyDocInfo(QString &xml)
+{
+    qDebug() << "[OFD] fillEmptyDocInfo: xml size =" << xml.size();
+
+    // <ofd:DocInfo/>
+    QRegularExpression reSelf(QStringLiteral(
+        R"(<([A-Za-z_][\w.-]*:)?DocInfo\s*/>)"));
+    QRegularExpressionMatch m = reSelf.match(xml);
+
+    // <ofd:DocInfo>\s*</ofd:DocInfo>
+    if (!m.hasMatch()) {
+        QRegularExpression rePair(QStringLiteral(
+            R"(<([A-Za-z_][\w.-]*:)?DocInfo\s*>\s*</(?:[A-Za-z_][\w.-]*:)?DocInfo\s*>)"));
+        m = rePair.match(xml);
+    }
+
+    if (!m.hasMatch()) {
+        qDebug() << "[OFD] DocInfo has content OR not found -> NOT modified";
+        return false;
+    }
+
+    const QString prefix = m.captured(1);   // "ofd:" 或空
+
+    // DocID 每个文档唯一，用随机 UUID
+    const QString docId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+    // 完整字段（按你给的形式）
+    const QString repl =
+        QStringLiteral("<%1DocInfo>"
+                       "<%1DocID>%2</%1DocID>"
+                       "<%1Author>Founder</%1Author>"
+                       "<%1CreationDate>2026-12-6</%1CreationDate>"
+                       "<%1ModDate>2026-12-6</%1ModDate>"
+                       "<%1Creator>WPS 文字</%1Creator>"
+                       "<%1CustomDatas>"
+                         "<%1CustomData Name=\"native_producer\">ksodomsdkqt_20250121</%1CustomData>"
+                         "<%1CustomData Name=\"ICV\">BAD7DBB06FFEF2F0B449156B3AE376A4_41</%1CustomData>"
+                       "</%1CustomDatas>"
+                       "</%1DocInfo>")
+            .arg(prefix, docId);
+
+    xml = xml.left(m.capturedStart())
+        + repl
+        + xml.mid(m.capturedStart() + m.capturedLength());
+
+    qDebug().noquote() << "[OFD] DocInfo filled:\n" << repl;
+    return true;
+}
+
+static bool prepareOfdForOpen(const QString &srcPath,
+                              QString *openPath,
+                              QString *err)
+{
+    *openPath = srcPath;
+
+    QFile f(srcPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (err) *err = QStringLiteral("无法读取 OFD 文件: %1").arg(f.errorString());
+        return false;
+    }
+
+    const QByteArray zip = f.readAll();
+    f.close();
+
+    QList<ZipEntry> entries;
+    if (!readZipEntries(zip, entries, err))
+        return false;
+
+    int ofdXmlIndex = -1;
+    for (int i = 0; i < entries.size(); ++i) {
+        if (QString::fromUtf8(entries[i].name).compare(
+                QStringLiteral("OFD.xml"), Qt::CaseInsensitive) == 0) {
+            ofdXmlIndex = i;
+            break;
+        }
+    }
+
+    // 没有 OFD.xml 不处理，交给库自己判断
+    if (ofdXmlIndex < 0)
+        return true;
+
+    QString xml = QString::fromUtf8(entries[ofdXmlIndex].data);
+
+    // 只有 DocInfo 为空才修改
+    if (!fillEmptyDocInfo(xml))
+        return true;
+
+    entries[ofdXmlIndex].data = xml.toUtf8();
+
+    const QString tmpPath =
+        QDir::tempPath()
+        + QStringLiteral("/xyofd_")
+        + QUuid::createUuid().toString(QUuid::WithoutBraces)
+        + QStringLiteral(".ofd");
+
+    if (!writeZipStore(tmpPath, entries, err))
+        return false;
+
+    *openPath = tmpPath;
+    return true;
+}
+
+} // namespace
 // ==================================================================
 // PageGridWidget —— 自定义拖拽排序
 // ==================================================================
@@ -355,7 +727,16 @@ MainWindow::MainWindow(QWidget *parent)
     ui->verticalLayout->addWidget(ui->scrollArea);
 
     xilou_InitLibrary();
-
+    // 清理历史上残留的临时 OFD（旧版代码遗留，或崩溃遗留）
+        {
+            const QDir tmp(QDir::tempPath());
+            for (const QFileInfo &fi : tmp.entryInfoList(
+                     QStringList() << "xyofd_*.ofd", QDir::Files)) {
+                    if (QFile::remove(fi.absoluteFilePath()))
+                        qDebug() << "[OFD] startup removed stale temp:"
+                                 << fi.absoluteFilePath();
+            }
+        }
     // ---- 多页网格视图 ----
     m_grid = new PageGridWidget(ui->centralwidget);
     m_grid->hide();
@@ -724,11 +1105,35 @@ void MainWindow::openFile(const QString &filePath)
     if (filePath.isEmpty())
         return;
 
-    CPackageManager *pkg = new CPackageManager(filePath, QString());
+    QString openPath = filePath;
+    bool madeTempOfd = false;
+
+    // 只有 OFD 才做 DocInfo 预处理
+    if (QFileInfo(filePath).suffix().compare(QStringLiteral("ofd"),
+                                             Qt::CaseInsensitive) == 0)
+    {
+        QString err;
+        if (!prepareOfdForOpen(filePath, &openPath, &err))
+        {
+            QMessageBox::warning(this, tr("错误"),
+                                 tr("预处理 OFD 文件失败：\n%1").arg(err));
+            return;
+        }
+
+        madeTempOfd = (openPath != filePath);
+    }
+    qDebug() << "11111111111111111111:openPath" << openPath;
+    qDebug() << "222222222222222222222filePath" << filePath;
+    CPackageManager *pkg = new CPackageManager(openPath, QString());
+    qDebug() << "333333333333333333333333333333333333";
     if (!pkg->GetDoc())
     {
         QMessageBox::information(this, tr("错误"), tr("文件打开失败！"));
         delete pkg;
+
+        if (madeTempOfd)
+            QFile::remove(openPath);
+
         return;
     }
 
@@ -737,6 +1142,10 @@ void MainWindow::openFile(const QString &filePath)
     m_pkgs.append(pkg);
     m_pkg = pkg;
 
+    // 临时 OFD 要等 clearAll 之后再加，避免刚生成就被 clearAll 删掉
+    if (madeTempOfd)
+        m_tempOfdFiles.append(openPath);
+
     const int n = xilou_GetPageCount(pkg->GetDoc());
     for (int i = 0; i < n; ++i)
         m_pages.append(PageEntry(pkg, i));
@@ -744,9 +1153,12 @@ void MainWindow::openFile(const QString &filePath)
     m_curPage = 0;
     m_dirty   = false;
 
+    // 标题仍显示用户原始路径
     setWindowTitle(QString("XYOfdReader - %1[*]").arg(filePath));
     setWindowModified(false);
+
     fitToWindow();
+
     if (m_multiPage)
         buildGridFromPages();
     else
@@ -1702,8 +2114,15 @@ void MainWindow::on_actionToPDF_triggered()
 
 void MainWindow::on_actionverify_triggered()
 {
-    if (m_pkg && m_pkg->GetDoc())
-    {
+    if (!m_pkg || !m_pkg->GetDoc()) return;
+
+        // 先判断文件类型：Xilou 签章解析仅对 OFD 有效
+        const QString suffix = QFileInfo(m_pkg->GetFilePath()).suffix().toLower();
+        if (suffix != "ofd") {
+            QMessageBox::information(this, "verify",
+                "验章功能仅支持 OFD 文件。PDF 文件无内置签章解析能力。");
+            return;
+        }
         long count = xilou_docsign_count(m_pkg->GetDoc());
         QString allmsg;
         QString verify_msg("");
@@ -1735,7 +2154,6 @@ void MainWindow::on_actionverify_triggered()
             count--;
         }
         QMessageBox::information(NULL, "verify", allmsg);
-    }
 }
 
 void MainWindow::on_actionImg2PDF_triggered()
